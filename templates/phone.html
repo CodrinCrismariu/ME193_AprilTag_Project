@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Camera Stream</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin:0; background:#0b0d10; color:#e6e8eb; font:16px/1.4 system-ui, sans-serif;
+         display:flex; flex-direction:column; min-height:100dvh; }
+  video { width:100%; flex:1; object-fit:cover; background:#000; }
+  .bar { display:flex; gap:12px; align-items:center; padding:14px 16px; }
+  button { flex:1; padding:14px; font-size:16px; border:0; border-radius:10px;
+           background:#3b82f6; color:#fff; }
+  button.stop { background:#374151; }
+  #stat { font-variant-numeric:tabular-nums; opacity:.75; font-size:14px; }
+</style>
+</head>
+<body>
+<video id="v" playsinline muted autoplay></video>
+<div class="bar">
+  <button id="btn">Start streaming</button>
+  <span id="stat">idle</span>
+</div>
+<script>
+const FPS = 15, WIDTH = 640, QUALITY = 0.6;
+const v = document.getElementById('v'), btn = document.getElementById('btn'),
+      stat = document.getElementById('stat');
+const canvas = document.createElement('canvas');
+let stream = null, timer = null, sent = 0, inflight = false;
+
+async function start() {
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 } }, audio: false });
+  v.srcObject = stream;
+  await v.play();
+  timer = setInterval(tick, 1000 / FPS);
+  btn.textContent = 'Stop'; btn.classList.add('stop');
+}
+
+function stop() {
+  clearInterval(timer); timer = null;
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; v.srcObject = null;
+  btn.textContent = 'Start streaming'; btn.classList.remove('stop');
+  stat.textContent = 'stopped';
+}
+
+function tick() {
+  if (inflight || !v.videoWidth) return;          // drop frames instead of queueing
+  const scale = WIDTH / v.videoWidth;
+  canvas.width = WIDTH; canvas.height = Math.round(v.videoHeight * scale);
+  canvas.getContext('2d').drawImage(v, 0, 0, canvas.width, canvas.height);
+  canvas.toBlob(blob => {
+    if (!blob) return;
+    inflight = true;
+    fetch('/frame', { method: 'POST', body: blob,
+                      headers: { 'Content-Type': 'image/jpeg' } })
+      .then(() => { sent++; stat.textContent = sent + ' frames'; })
+      .catch(e => { stat.textContent = 'error'; })
+      .finally(() => { inflight = false; });
+  }, 'image/jpeg', QUALITY);
+}
+
+btn.onclick = () => stream ? stop() : start().catch(e => stat.textContent = e.name);
+</script>
+</body>
+</html>

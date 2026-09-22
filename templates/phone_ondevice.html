@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>AprilTag Tracker</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { height:100%; }
+  body { margin:0; background:#0b0d10; color:#e6e8eb; font:16px/1.4 system-ui, sans-serif;
+         display:flex; min-height:100dvh;
+         padding-left:env(safe-area-inset-left); padding-right:env(safe-area-inset-right); }
+  #stage { position:relative; background:#000; overflow:hidden; flex:1; min-width:0; min-height:0; }
+  #v, #overlay { position:absolute; inset:0; width:100%; height:100%; }
+  #v { object-fit:contain; }
+  .bar { display:flex; gap:12px; align-items:center; padding:12px 16px; flex:0 0 auto; }
+  button { padding:14px; font-size:16px; border:0; border-radius:10px;
+           background:#3b82f6; color:#fff; flex:1; }
+  button:disabled { background:#374151; opacity:.6; }
+  button.stop { background:#374151; }
+  #stat { font-variant-numeric:tabular-nums; opacity:.8; font-size:13px; white-space:pre;
+          min-width:7ch; }
+
+  /* Portrait: video on top, controls underneath. */
+  body { flex-direction:column; }
+  .bar { flex-direction:row; }
+
+  /* Landscape: controls become a narrow side rail so the video keeps the
+     full height of the screen, which is the usable area when tracking. */
+  @media (orientation: landscape) {
+    body { flex-direction:row-reverse; }
+    .bar { flex-direction:column; width:148px; padding:12px; justify-content:center; }
+    button { flex:0 0 auto; width:100%; }
+    #stat { text-align:center; }
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="v" playsinline muted autoplay></video>
+  <canvas id="overlay"></canvas>
+</div>
+<div class="bar">
+  <button id="btn" disabled>Loading…</button>
+  <span id="stat">loading OpenCV</span>
+</div>
+
+<script>
+// Config injected by the server so phone and Python agree on the numbers.
+const TAG_SIZE   = {{ tag_size }};        // metres, black square edge
+const FOV_DEG    = {{ fov_deg }};         // across the LONG image axis
+const FAMILY     = "{{ family }}";
+const DETECT_LONG = {{ detect_long }};    // detection res on the LONG axis
+const POST_HZ    = 20;                    // max pose posts per second
+
+const v = document.getElementById('v'), overlay = document.getElementById('overlay'),
+      btn = document.getElementById('btn'), stat = document.getElementById('stat');
+const work = document.createElement('canvas');
+const wctx = work.getContext('2d', { willReadFrequently: true });
+const octx = overlay.getContext('2d');
+
+let cv = null, detector = null, objPts = null, Kmat = null, distMat = null, kFocal = null;
+let stream = null, running = false, lastPost = 0, fps = 0, fpsT = 0, fpsN = 0;
+
+const DICTS = { '36h11': 'DICT_APRILTAG_36h11', '36h10': 'DICT_APRILTAG_36h10',
+                '25h9': 'DICT_APRILTAG_25h9',  '16h5': 'DICT_APRILTAG_16h5' };
+
+function setObjectPoints() {
+  // Tag corners in the tag frame, in aruco's corner order. Matches
+  // AprilTagPoseDetector.obj_pts in apriltag_pose.py exactly.
+  const h = TAG_SIZE / 2;
+  if (objPts) objPts.delete();
+  objPts = cv.matFromArray(4, 1, cv.CV_32FC3,
+                           [-h, h, 0,  h, h, 0,  h, -h, 0,  -h, -h, 0]);
+}
+
+function ensureIntrinsics(w, h) {
+  // Focal length from the LONG axis, so a portrait or landscape frame both work.
+  const f = (Math.max(w, h) / 2) / Math.tan(FOV_DEG * Math.PI / 360);
+  if (Kmat && kFocal === f && Kmat.data64F[2] === w / 2) return;
+  if (Kmat) Kmat.delete();
+  Kmat = cv.matFromArray(3, 3, cv.CV_64F, [f, 0, w / 2,  0, f, h / 2,  0, 0, 1]);
+  kFocal = f;
+}
+
+window.addEventListener('load', () => {
+  const s = document.createElement('script');
+  s.src = "{{ url_for('static', filename='js/opencv.js') }}";
+  s.onload = () => {
+    const mod = window.cv;
+    const ready = (c) => {
+      cv = c;
+      const dict = cv.getPredefinedDictionary(cv[DICTS[FAMILY]]);
+      const params = new cv.aruco_DetectorParameters();
+      params.cornerRefinementMethod = cv.CORNER_REFINE_APRILTAG;
+      detector = new cv.aruco_ArucoDetector(dict, params,
+                                            new cv.aruco_RefineParameters(10, 3, true));
+      distMat = cv.Mat.zeros(5, 1, cv.CV_64F);
+      setObjectPoints();
+      btn.disabled = false; btn.textContent = 'Start tracking'; stat.textContent = 'ready';
+    };
+    if (mod && typeof mod.then === 'function') mod.then(ready);
+    else if (mod && mod.getPredefinedDictionary) ready(mod);
+    else mod.onRuntimeInitialized = () => ready(window.cv);
+  };
+  s.onerror = () => { stat.textContent = 'OpenCV failed to load'; };
+  document.body.appendChild(s);
+});
+
+async function start() {
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: { ideal: 'environment' },
+             width: { ideal: 1280 }, height: { ideal: 720 },
+             frameRate: { ideal: 30 } },
+    audio: false });
+  v.srcObject = stream;
+  await v.play();
+  running = true;
+  btn.textContent = 'Stop'; btn.classList.add('stop');
+  requestAnimationFrame(loop);
+}
+
+function stop() {
+  running = false;
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; v.srcObject = null;
+  octx.clearRect(0, 0, overlay.width, overlay.height);
+  btn.textContent = 'Start tracking'; btn.classList.remove('stop');
+  stat.textContent = 'stopped';
+  fetch('/tags', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                   body: JSON.stringify({ w: 0, h: 0, tags: [] }) }).catch(() => {});
+}
+
+// Project a tag-frame point through (R,t) into work-canvas pixels.
+function project(R, t, p, f, cx, cy) {
+  const x = R[0]*p[0] + R[1]*p[1] + R[2]*p[2] + t[0];
+  const y = R[3]*p[0] + R[4]*p[1] + R[5]*p[2] + t[1];
+  const z = R[6]*p[0] + R[7]*p[1] + R[8]*p[2] + t[2];
+  if (z <= 1e-6) return null;
+  return [cx + f * x / z, cy + f * y / z];
+}
+
+function loop() {
+  if (!running) return;
+  const vw = v.videoWidth, vh = v.videoHeight;
+  if (!vw || !detector) { requestAnimationFrame(loop); return; }
+
+  // Downscale by the LONG axis, so portrait and landscape get the same detail.
+  const scale = DETECT_LONG / Math.max(vw, vh);
+  const dw = Math.round(vw * scale), dh = Math.round(vh * scale);
+  if (work.width !== dw || work.height !== dh) { work.width = dw; work.height = dh; }
+  wctx.drawImage(v, 0, 0, dw, dh);
+  const img = wctx.getImageData(0, 0, dw, dh);
+
+  ensureIntrinsics(dw, dh);
+  const f = kFocal, cx = dw / 2, cy = dh / 2;
+
+  const src = cv.matFromArray(dh, dw, cv.CV_8UC4, img.data);
+  const gray = new cv.Mat();
+  cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+  const corners = new cv.MatVector(), ids = new cv.Mat();
+  detector.detectMarkers(gray, corners, ids);
+
+  // Map detection pixels -> on-screen pixels (video uses object-fit: contain).
+  // Backing store at device pixel ratio, so the overlay stays crisp on retina;
+  // recomputed every frame so rotating the phone re-fits it immediately.
+  const box = v.getBoundingClientRect();
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  const ow = Math.round(box.width * dpr), oh = Math.round(box.height * dpr);
+  if (overlay.width !== ow || overlay.height !== oh) { overlay.width = ow; overlay.height = oh; }
+  octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const dispScale = Math.min(box.width / vw, box.height / vh);
+  const offX = (box.width - vw * dispScale) / 2, offY = (box.height - vh * dispScale) / 2;
+  const toScreen = p => [offX + (p[0] / scale) * dispScale, offY + (p[1] / scale) * dispScale];
+
+  octx.clearRect(0, 0, box.width, box.height);
+  const tags = [];
+
+  for (let i = 0; i < ids.rows; i++) {
+    const quad = corners.get(i);
+    const rvec = new cv.Mat(), tvec = new cv.Mat();
+    let ok = false;
+    try {
+      ok = cv.solvePnP(objPts, quad, Kmat, distMat, rvec, tvec, false,
+                       cv.SOLVEPNP_IPPE_SQUARE);
+    } catch (e) { ok = false; }
+    if (!ok) { rvec.delete(); tvec.delete(); continue; }
+
+    const t = [tvec.data64F[0], tvec.data64F[1], tvec.data64F[2]];
+    const Rm = new cv.Mat();
+    cv.Rodrigues(rvec, Rm);
+    const R = Array.from(Rm.data64F);
+
+    const pts = [];
+    for (let k = 0; k < 4; k++) pts.push(toScreen([quad.data32F[k*2], quad.data32F[k*2+1]]));
+    octx.lineWidth = 3; octx.strokeStyle = '#00ffff';
+    octx.beginPath();
+    pts.forEach((p, k) => k ? octx.lineTo(p[0], p[1]) : octx.moveTo(p[0], p[1]));
+    octx.closePath(); octx.stroke();
+
+    const a = TAG_SIZE / 2;
+    const o = project(R, t, [0, 0, 0], f, cx, cy);
+    if (o) for (const [p, color] of [[[a,0,0],'#ff3b30'], [[0,a,0],'#34c759'], [[0,0,-a],'#0a84ff']]) {
+      const e = project(R, t, p, f, cx, cy);
+      if (!e) continue;
+      const s0 = toScreen(o), s1 = toScreen(e);
+      octx.strokeStyle = color; octx.lineWidth = 4;
+      octx.beginPath(); octx.moveTo(s0[0], s0[1]); octx.lineTo(s1[0], s1[1]); octx.stroke();
+    }
+
+    const dist = Math.hypot(t[0], t[1], t[2]);
+    const id = ids.data32S[i];
+    const tl = pts.reduce((a2, p) => [Math.min(a2[0], p[0]), Math.min(a2[1], p[1])], [1e9, 1e9]);
+    const label = `id ${id}  ${dist.toFixed(2)}m`;
+    octx.font = '600 15px system-ui'; octx.lineWidth = 4; octx.strokeStyle = '#000';
+    octx.strokeText(label, tl[0], tl[1] - 8);
+    octx.fillStyle = '#00ffff'; octx.fillText(label, tl[0], tl[1] - 8);
+
+    tags.push({ id, xyz: t, distance: dist, rvec: [rvec.data64F[0], rvec.data64F[1], rvec.data64F[2]],
+                corners: pts.map((_, k) => [quad.data32F[k*2] / scale, quad.data32F[k*2+1] / scale]) });
+    rvec.delete(); tvec.delete(); Rm.delete();
+  }
+
+  src.delete(); gray.delete(); corners.delete(); ids.delete();
+
+  fpsN++;
+  const now = performance.now();
+  if (now - fpsT > 500) { fps = fpsN * 1000 / (now - fpsT); fpsT = now; fpsN = 0; }
+
+  if (now - lastPost > 1000 / POST_HZ) {
+    lastPost = now;
+    fetch('/tags', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                     body: JSON.stringify({ w: vw, h: vh, tags }) }).catch(() => {});
+  }
+  stat.textContent = `${fps.toFixed(0)} fps\n${tags.length} tag(s)\n${dw}x${dh}`;
+  requestAnimationFrame(loop);
+}
+
+btn.onclick = () => running ? stop() : start().catch(e => stat.textContent = e.name);
+</script>
+</body>
+</html>
