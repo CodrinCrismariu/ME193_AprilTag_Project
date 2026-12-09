@@ -1,0 +1,7 @@
+legoeducation==1.1.1      # trike.py — LEGO AI & CS kit motors over BLE
+opencv-python==5.0.0.93   # apriltag_pose.py — aruco detection + solvePnP
+numpy>=1.24               # frame and pose arrays
+Flask>=3.0                # phone_stream.py — the HTTPS server the phone connects to
+cryptography>=42          # Flask's ssl_context="adhoc" self-signed certificate
+paho-mqtt>=2.0            # mqttlib.py — MQTT publish/subscribe
+pillow>=10                # building the presentation GIFs (assets/)
